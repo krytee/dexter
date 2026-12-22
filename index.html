@@ -4,6 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Dexter</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg">
+<meta name="theme-color" content="#07141c">
 <style>
 :root{color-scheme:light dark;--bg:#eef3f6;--fg:#10222e;--ac:#0a7c8c;--soft:#10222e22}
 @media (prefers-color-scheme:dark){:root{--bg:#07141c;--fg:#e4f4f7;--ac:#4fd8e8;--soft:#e4f4f722}}
@@ -19,13 +22,21 @@ h1{margin:0;font-weight:300;font-size:2.5rem}
 form{display:flex;gap:8px;width:min(100%,420px)}
 input{flex:1;min-width:0;padding:12px;border-radius:8px;border:1px solid var(--soft);background:transparent;color:var(--fg);font-size:1rem}
 form button{padding:12px 18px;border:0;border-radius:8px;background:var(--ac);color:var(--bg);font-size:1rem}
+#core{position:relative}
+#core::before,#core::after{content:"";position:absolute;inset:-14px;border-radius:50%;border:2px solid transparent;border-top-color:var(--ac);border-bottom-color:var(--soft);animation:spin 9s linear infinite}
+#core::after{inset:-26px;border-left-color:var(--ac);animation:spin 14s linear infinite reverse}
+#core.listen::before,#core.talk::before{animation-duration:1.5s}
+#links a{color:var(--ac);display:block;padding:8px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important}}
 </style>
 </head>
 <body>
 <h1>Dexter</h1>
 <button id="core" aria-label="Konuş">Konuş</button>
-<p id="you"></p>
+<p id="you" style="margin-top:12px"></p>
 <p id="say" aria-live="polite">Daireye dokun ve konuş.</p>
+<div id="links"></div>
+<label><input type="checkbox" id="wake"> "Dexter" deyince uyan (ekran açıkken)</label>
 <form id="f">
   <input id="t" placeholder="Ya da buraya yaz" autocomplete="off">
   <button>Gönder</button>
@@ -58,6 +69,10 @@ audio.onpause = () => core.classList.remove('talk');
 audio.onended = () => { core.classList.remove('talk'); relisten(); };
 
 async function speak(text){
+  busy++;
+  try { await speakNow(text); } finally { busy--; }
+}
+async function speakNow(text){
   say.textContent = text;
   hush();
   const mine = turn;
@@ -158,21 +173,124 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) { chat = false; hush(); if (listening) rec.abort(); }
 });
 
+// Gemini'nin çağırabildiği araçlar
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const store = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+let notes = load('dexterNotes', []), facts = load('dexterFacts', []), timers = load('dexterTimers', []);
+let busy = 0;
+
+setInterval(() => {
+  const due = timers.find(x => x.at <= Date.now());
+  if (!due || busy || listening) return;
+  timers = timers.filter(x => x !== due); store('dexterTimers', timers);
+  navigator.vibrate?.([400, 200, 400]);
+  speak('Süre doldu: ' + due.label);
+}, 1000);
+
+async function weather(city){
+  const g = await (await fetch('https://geocoding-api.open-meteo.com/v1/search?count=1&language=tr&name=' + encodeURIComponent(city))).json();
+  const p = g.results?.[0];
+  if (!p) return { hata: 'şehir bulunamadı' };
+  const r = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${p.latitude}&longitude=${p.longitude}&current=temperature_2m,apparent_temperature,wind_speed_10m,precipitation&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=2`);
+  if (!r.ok) return { hata: 'hava durumu alınamadı' };
+  const d = await r.json();
+  return { sehir: p.name, simdi: d.current, gunluk_bugun_yarin: d.daily };
+}
+
+function openLink(url, label){
+  const a = Object.assign(document.createElement('a'), { href: url, target: '_blank', rel: 'noopener', textContent: label });
+  document.getElementById('links').replaceChildren(a);
+  window.open(url, '_blank', 'noopener');
+  return { sonuc: 'bağlantı ekranda; açılmadıysa kullanıcı dokunmalı' };
+}
+
+async function snapshot(){
+  const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+  try {
+    const v = document.createElement('video');
+    v.muted = true; v.playsInline = true; v.srcObject = stream;
+    await v.play();
+    await new Promise(r => setTimeout(r, 1200));
+    const c = document.createElement('canvas');
+    c.width = 768; c.height = Math.round(768 * v.videoHeight / v.videoWidth);
+    c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+    return c.toDataURL('image/jpeg', .8).split(',')[1];
+  } finally { stream.getTracks().forEach(x => x.stop()); }
+}
+
+const str = d => ({ type: 'STRING', description: d });
+const decl = (name, description, props) => ({ name, description, ...(props && { parameters: { type: 'OBJECT', properties: props, required: Object.keys(props) } }) });
+const tools = [
+  decl('zamanlayici_kur', 'Süre sonunda sesli hatırlatır', { saniye: { type: 'NUMBER' }, etiket: str('ne için') }),
+  decl('zamanlayicilari_iptal_et', 'Tüm zamanlayıcıları iptal eder'),
+  decl('not_ekle', 'Not kaydeder', { metin: str('not') }),
+  decl('notlari_oku', 'Kayıtlı notları getirir'),
+  decl('not_sil', 'Numarasıyla bir notu siler', { sira: { type: 'NUMBER' } }),
+  decl('aklinda_tut', 'Kullanıcı açıkça isteyince kalıcı bilgi saklar', { bilgi: str('bilgi') }),
+  decl('hafizayi_sil', 'Kalıcı bilgilerin tümünü siler'),
+  decl('hava_durumu', 'Şehrin güncel havası ve tahmini', { sehir: str('şehir adı; belirtilmediyse Ankara') }),
+  decl('youtube_ara', 'YouTube araması açar', { sorgu: str('arama') }),
+  decl('yol_tarifi', 'Google Haritalar yol tarifi açar', { hedef: str('yer') }),
+  decl('whatsapp_mesaji', 'WhatsApp mesajı hazırlar; kişiyi ve göndermeyi kullanıcı yapar', { mesaj: str('mesaj') }),
+  decl('kamera_bak', 'Arka kameradan fotoğraf çekip bakar; kullanıcı bir şeyi gösterip sorunca')
+];
+
+async function runTool(name, a = {}){
+  const q = encodeURIComponent;
+  switch (name) {
+    case 'zamanlayici_kur':
+      if (!(a.saniye > 0)) return { hata: 'geçersiz süre' };
+      timers.push({ at: Date.now() + a.saniye * 1000, label: a.etiket }); store('dexterTimers', timers);
+      return { sonuc: 'kuruldu (sayfa açık kalmalı)' };
+    case 'zamanlayicilari_iptal_et': timers = []; store('dexterTimers', timers); return { sonuc: 'iptal edildi' };
+    case 'not_ekle': notes.push(a.metin); store('dexterNotes', notes); return { sonuc: 'kaydedildi' };
+    case 'notlari_oku': return { notlar: notes.map((n, i) => ({ sira: i + 1, metin: n })) };
+    case 'not_sil':
+      if (!notes[a.sira - 1]) return { hata: 'öyle bir not yok' };
+      notes.splice(a.sira - 1, 1); store('dexterNotes', notes); return { sonuc: 'silindi' };
+    case 'aklinda_tut': facts.push(a.bilgi); store('dexterFacts', facts); return { sonuc: 'aklımda' };
+    case 'hafizayi_sil': facts = []; store('dexterFacts', facts); return { sonuc: 'silindi' };
+    case 'hava_durumu': return weather(a.sehir);
+    case 'youtube_ara': return openLink('https://www.youtube.com/results?search_query=' + q(a.sorgu), "YouTube'da aç");
+    case 'yol_tarifi': return openLink('https://www.google.com/maps/dir/?api=1&destination=' + q(a.hedef), 'Yol tarifini aç');
+    case 'whatsapp_mesaji': return openLink('https://wa.me/?text=' + q(a.mesaj), "WhatsApp'ta gönder");
+  }
+  return { hata: 'bilinmeyen araç' };
+}
+
 async function think(text){
   const key = keyEl.value.trim();
   if (!key) return 'Sohbet için ses ayarlarına Gemini anahtarını girmelisin.';
   const messages = [...history, { role: 'user', parts: [{ text }] }];
-  const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent', {
-    method: 'POST',
-    headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: 'Sen Dexter adında Türkçe konuşan sesli asistansın. Cevapların sesli okunacak: en fazla üç kısa cümle, samimi, düz metin; markdown ve emoji yok. Bilmediğin ya da güncel olup emin olamadığın şeyi uydurma.' + (userName ? ' Kullanıcının adı ' + userName + '.' : '') }] },
-      contents: messages
-    })
-  });
-  if (!res.ok) throw new Error(res.status === 429 ? 'ücretsiz sınır doldu' : res.status);
-  const parts = (await res.json()).candidates?.[0]?.content?.parts || [];
-  const reply = parts.filter(p => !p.thought).map(p => p.text || '').join('').trim();
+  const system = 'Sen Dexter adında Türkçe konuşan sesli asistansın. Cevapların sesli okunacak: en fazla üç kısa cümle, günlük brifing hariç; samimi, düz metin; markdown ve emoji yok. Bilmediğin şeyi uydurma. Gereken işlerde araçları kullan. "Günaydın" denirse hava_durumu ve notlari_oku ile kısa bir brifing ver.'
+    + ' Şu an: ' + new Date().toLocaleString('tr-TR', { dateStyle: 'full', timeStyle: 'short' }) + '.'
+    + (userName ? ' Kullanıcının adı ' + userName + '.' : '')
+    + (facts.length ? ' Aklında tuttukların: ' + facts.join('; ') : '');
+  const contents = [...messages];
+  let reply = '';
+  for (let step = 0; step < 5 && !reply; step++) {
+    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent', {
+      method: 'POST',
+      headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents, tools: [{ functionDeclarations: tools }] })
+    });
+    if (!res.ok) throw new Error(res.status === 429 ? 'ücretsiz sınır doldu' : res.status);
+    const content = (await res.json()).candidates?.[0]?.content;
+    const parts = content?.parts || [];
+    const calls = parts.filter(p => p.functionCall);
+    if (!calls.length) { reply = parts.filter(p => !p.thought).map(p => p.text || '').join('').trim(); break; }
+    contents.push(content);
+    const results = [], images = [];
+    for (const { functionCall: c } of calls) {
+      let out;
+      try {
+        if (c.name === 'kamera_bak') { images.push({ inlineData: { mimeType: 'image/jpeg', data: await snapshot() } }); out = { sonuc: 'fotoğraf ekte' }; }
+        else out = await runTool(c.name, c.args);
+      } catch (e) { out = { hata: e.message }; }
+      results.push({ functionResponse: { name: c.name, ...(c.id && { id: c.id }), response: out } });
+    }
+    contents.push({ role: 'user', parts: [...results, ...images] });
+  }
   if (!reply) throw new Error('boş cevap');
   history = [...messages, { role: 'model', parts: [{ text: reply }] }].slice(-20);
   remember();
@@ -195,6 +313,7 @@ async function handle(text){
     : commands.find(c => c.words.some(w => t.includes(w)));
   if (c) return speak(c.run());
   say.textContent = 'Düşünüyorum…';
+  busy++;
   try {
     const reply = await think(text);
     if (mine === turn) speak(reply);
@@ -202,7 +321,7 @@ async function handle(text){
     if (mine !== turn) return;
     chat = false;
     say.textContent = 'Cevap alamadım: ' + err.message;
-  }
+  } finally { busy--; }
 }
 
 const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -210,26 +329,44 @@ let rec, listening = false;
 if (Recognition){
   rec = new Recognition();
   rec.lang = 'tr-TR';
-  rec.onstart = () => { listening = true; core.classList.add('listen'); say.textContent = 'Dinliyorum…'; };
+  rec.onstart = () => { listening = true; core.classList.add('listen'); if (chat || !wakeEl.checked) say.textContent = 'Dinliyorum…'; };
   rec.onend = () => {
     listening = false;
     core.classList.remove('listen');
     if (say.textContent === 'Dinliyorum…') { chat = false; say.textContent = 'Daireye dokunup konuş.'; }
   };
-  rec.onresult = e => handle(e.results[0][0].transcript);
+  rec.onresult = e => {
+    let text = e.results[0][0].transcript;
+    if (wakeEl.checked && !chat) {
+      const m = text.match(/dexter[,.!]?\s*(.*)/i);
+      if (!m) return;
+      chat = true; text = m[1];
+      if (!text) return speak('Efendim?');
+    }
+    handle(text);
+  };
   rec.onerror = e => {
+    const standby = wakeEl.checked && !chat;
     chat = false;
-    if (e.error === 'aborted') return;
+    if (e.error === 'not-allowed') wakeEl.checked = false;
+    else if (standby || e.error === 'aborted') return;
     say.textContent = e.error === 'not-allowed'
       ? 'Mikrofon izni kapalı. Chrome site ayarlarından izin ver.'
       : 'Seni duyamadım. Daireye tekrar dokun.';
   };
 }
 
+const wakeEl = document.getElementById('wake');
+wakeEl.onchange = () => { if (!wakeEl.checked && listening) rec.abort(); };
+setInterval(() => {
+  if (rec && wakeEl.checked && !listening && !busy && !document.hidden && audio.paused && !speechSynthesis.speaking) { try { rec.start(); } catch {} }
+}, 1500);
+
 core.onclick = () => {
   if (!rec) { say.textContent = 'Bu tarayıcı ses tanımayı desteklemiyor. Chrome ile aç.'; return; }
   hush();
-  if (listening) { chat = false; rec.stop(); }
+  if (listening && (chat || !wakeEl.checked)) { chat = false; rec.stop(); }
+  else if (listening) { chat = true; say.textContent = 'Dinliyorum…'; }
   else { chat = true; rec.start(); }
 };
 
