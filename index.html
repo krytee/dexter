@@ -30,35 +30,179 @@ form button{padding:12px 18px;border:0;border-radius:8px;background:var(--ac);co
   <input id="t" placeholder="Ya da buraya yaz" autocomplete="off">
   <button>Gönder</button>
 </form>
+<details>
+  <summary>Ses ayarları</summary>
+  <p><label>Ses <select id="voice"></select></label></p>
+  <p><label>Ton <input type="range" id="pitch" min="0.5" max="1.5" step="0.05" value="1"></label></p>
+  <p><label>Hız <input type="range" id="rate" min="0.7" max="1.4" step="0.05" value="1"></label></p>
+  <p><label>Gemini API anahtarı <input type="password" id="key" autocomplete="off"></label></p>
+  <p>Anahtar boşsa cihaz sesi kullanılır.</p>
+  <button type="button" id="try">Sesi dene</button>
+  <button type="button" id="forget">Konuşmayı unut</button>
+</details>
 <script>
 const core = document.getElementById('core');
 const you = document.getElementById('you');
 const say = document.getElementById('say');
 
-function speak(text){
-  say.textContent = text;
+const audio = new Audio();
+let turn = 0;
+function hush(){
+  turn++;
+  audio.pause();
   speechSynthesis.cancel();
+  core.classList.remove('talk');
+}
+audio.onplay = () => core.classList.add('talk');
+audio.onpause = () => core.classList.remove('talk');
+audio.onended = () => { core.classList.remove('talk'); relisten(); };
+
+async function speak(text){
+  say.textContent = text;
+  hush();
+  const mine = turn;
+  const key = keyEl.value.trim();
+  if (!key) return deviceSpeak(text);
+  try {
+    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-tts:generateContent', {
+      method: 'POST',
+      headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text }] }],
+        generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { voice: 'Charon' } } }
+      })
+    });
+    if (!res.ok) throw new Error(res.status === 429 ? 'ücretsiz sınır doldu' : res.status);
+    const data = (await res.json()).candidates[0].content.parts[0].inlineData.data;
+    if (mine !== turn) return;
+    URL.revokeObjectURL(audio.src);
+    const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
+    audio.src = URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }));
+    audio.playbackRate = +rateEl.value;
+    await audio.play();
+  } catch (err) {
+    if (mine !== turn) return;
+    say.textContent = text + ' (Gemini sesi çalışmadı: ' + err.message + ')';
+    deviceSpeak(text);
+  }
+}
+
+function deviceSpeak(text){
   const u = new SpeechSynthesisUtterance(text);
   u.lang = 'tr-TR';
   u.onstart = () => core.classList.add('talk');
-  u.onend = u.onerror = () => core.classList.remove('talk');
+  const mine = turn;
+  u.onend = () => { core.classList.remove('talk'); if (mine === turn) relisten(); };
+  u.onerror = () => core.classList.remove('talk');
+  const v = speechSynthesis.getVoices().find(v => v.voiceURI === voiceEl.value);
+  if (v) u.voice = v;
+  u.pitch = +pitchEl.value;
+  u.rate = +rateEl.value;
   speechSynthesis.speak(u);
 }
 
+const voiceEl = document.getElementById('voice');
+const pitchEl = document.getElementById('pitch');
+const rateEl = document.getElementById('rate');
+let saved = {};
+try { saved = JSON.parse(localStorage.getItem('dexterVoice')) || {}; } catch {}
+pitchEl.value = saved.pitch || 1;
+rateEl.value = saved.rate || 1;
+
+function loadVoices(){
+  const list = speechSynthesis.getVoices().filter(v => v.lang.toLowerCase().startsWith('tr'));
+  voiceEl.replaceChildren(new Option('Cihazın varsayılanı',''), ...list.map(v => new Option(v.name, v.voiceURI)));
+  voiceEl.value = list.some(v => v.voiceURI === saved.voice) ? saved.voice : '';
+}
+loadVoices();
+speechSynthesis.onvoiceschanged = loadVoices;
+
+const keyEl = document.getElementById('key');
+try { keyEl.value = localStorage.getItem('dexterGemini') || ''; } catch {}
+keyEl.onchange = () => { try { localStorage.setItem('dexterGemini', keyEl.value.trim()); } catch {} };
+
+function saveVoice(){
+  saved = { voice: voiceEl.value, pitch: pitchEl.value, rate: rateEl.value };
+  try { localStorage.setItem('dexterVoice', JSON.stringify(saved)); } catch {}
+}
+voiceEl.onchange = pitchEl.onchange = rateEl.onchange = saveVoice;
+document.getElementById('try').onclick = () => (chat = false, speak('Merhaba, ben Dexter. Sesim böyle nasıl?'));
+
 // Yeni yetenekleri bu listeye ekleyeceğiz
 const commands = [
-  { words: ['merhaba','selam'], run: () => 'Merhaba, ben Dexter. Seni dinliyorum.' },
-  { words: ['adın ne','kimsin'], run: () => 'Benim adım Dexter.' },
-  { words: ['saat'], run: () => 'Saat ' + new Date().toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'}) },
-  { words: ['tarih','bugün','günlerden'], run: () => 'Bugün ' + new Date().toLocaleDateString('tr-TR',{day:'numeric',month:'long',year:'numeric',weekday:'long'}) },
-  { words: ['nasılsın'], run: () => 'Gayet iyiyim. Sen nasılsın?' }
+  { words: ['saat kaç','saati söyle'], run: () => 'Saat ' + new Date().toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'}) },
+  { words: ['tarih ne','bugünün tarihi','günlerden ne','hangi gündeyiz','ayın kaçı'], run: () => 'Bugün ' + new Date().toLocaleDateString('tr-TR',{day:'numeric',month:'long',year:'numeric',weekday:'long'}) }
 ];
 
-function handle(text){
+let chat = false;   // sesle başlayınca cevaptan sonra tekrar dinler
+let history = [], userName = '';
+try {
+  history = JSON.parse(localStorage.getItem('dexterHistory')) || [];
+  userName = localStorage.getItem('dexterName') || '';
+} catch {}
+function remember(){
+  try {
+    localStorage.setItem('dexterHistory', JSON.stringify(history));
+    localStorage.setItem('dexterName', userName);
+  } catch {}
+}
+document.getElementById('forget').onclick = () => {
+  chat = false; hush(); history = []; userName = ''; remember();
+  say.textContent = 'Konuşmayı unuttum.';
+};
+
+function relisten(){
+  if (chat && rec && !listening && !document.hidden) { try { rec.start(); } catch {} }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { chat = false; hush(); if (listening) rec.abort(); }
+});
+
+async function think(text){
+  const key = keyEl.value.trim();
+  if (!key) return 'Sohbet için ses ayarlarına Gemini anahtarını girmelisin.';
+  const messages = [...history, { role: 'user', parts: [{ text }] }];
+  const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent', {
+    method: 'POST',
+    headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: 'Sen Dexter adında Türkçe konuşan sesli asistansın. Cevapların sesli okunacak: en fazla üç kısa cümle, samimi, düz metin; markdown ve emoji yok. Bilmediğin ya da güncel olup emin olamadığın şeyi uydurma.' + (userName ? ' Kullanıcının adı ' + userName + '.' : '') }] },
+      contents: messages
+    })
+  });
+  if (!res.ok) throw new Error(res.status === 429 ? 'ücretsiz sınır doldu' : res.status);
+  const parts = (await res.json()).candidates?.[0]?.content?.parts || [];
+  const reply = parts.filter(p => !p.thought).map(p => p.text || '').join('').trim();
+  if (!reply) throw new Error('boş cevap');
+  history = [...messages, { role: 'model', parts: [{ text: reply }] }].slice(-20);
+  remember();
+  return reply;
+}
+
+async function handle(text){
   you.textContent = text;
-  const t = text.toLocaleLowerCase('tr-TR');
-  const c = commands.find(c => c.words.some(w => t.includes(w)));
-  speak(c ? c.run() : 'Bunu henüz bilmiyorum.');
+  hush();
+  const mine = turn;
+  const t = text.toLocaleLowerCase('tr-TR').replace(/[.!?]+$/, '').trim();
+  if (['dur','yeter','sus','görüşürüz','kapat'].includes(t)) { chat = false; return speak('Tamam, görüşürüz.'); }
+  const name = text.match(/(?:benim adım|bana)\s+(\p{L}+)(?:\s+de)?[.!]?$/iu);
+  if (name && (t.startsWith('benim adım') || t.endsWith(' de')) && !['ne','neydi','kim'].includes(name[1].toLocaleLowerCase('tr-TR'))) {
+    userName = name[1]; remember();
+    return speak('Memnun oldum ' + userName + '.');
+  }
+  const c = t === 'saat' || t === 'tarih'
+    ? commands.find(c => c.words[0].startsWith(t))
+    : commands.find(c => c.words.some(w => t.includes(w)));
+  if (c) return speak(c.run());
+  say.textContent = 'Düşünüyorum…';
+  try {
+    const reply = await think(text);
+    if (mine === turn) speak(reply);
+  } catch (err) {
+    if (mine !== turn) return;
+    chat = false;
+    say.textContent = 'Cevap alamadım: ' + err.message;
+  }
 }
 
 const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -70,10 +214,12 @@ if (Recognition){
   rec.onend = () => {
     listening = false;
     core.classList.remove('listen');
-    if (say.textContent === 'Dinliyorum…') say.textContent = 'Seni duyamadım. Daireye tekrar dokun.';
+    if (say.textContent === 'Dinliyorum…') { chat = false; say.textContent = 'Daireye dokunup konuş.'; }
   };
   rec.onresult = e => handle(e.results[0][0].transcript);
   rec.onerror = e => {
+    chat = false;
+    if (e.error === 'aborted') return;
     say.textContent = e.error === 'not-allowed'
       ? 'Mikrofon izni kapalı. Chrome site ayarlarından izin ver.'
       : 'Seni duyamadım. Daireye tekrar dokun.';
@@ -82,14 +228,16 @@ if (Recognition){
 
 core.onclick = () => {
   if (!rec) { say.textContent = 'Bu tarayıcı ses tanımayı desteklemiyor. Chrome ile aç.'; return; }
-  speechSynthesis.cancel();
-  core.classList.remove('talk');
-  if (listening) rec.stop(); else rec.start();
+  hush();
+  if (listening) { chat = false; rec.stop(); }
+  else { chat = true; rec.start(); }
 };
 
 document.getElementById('f').onsubmit = e => {
   e.preventDefault();
+  chat = false;
   const input = document.getElementById('t');
+  if (listening) rec.abort();
   if (input.value.trim()) handle(input.value.trim());
   input.value = '';
 };
