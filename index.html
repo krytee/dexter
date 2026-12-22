@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dexter</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef3f6;--fg:#10222e;--ac:#0a7c8c;--soft:#10222e22}
+@media (prefers-color-scheme:dark){:root{--bg:#07141c;--fg:#e4f4f7;--ac:#4fd8e8;--soft:#e4f4f722}}
+body{margin:0;min-height:100dvh;background:var(--bg);color:var(--fg);font-family:system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px;padding:24px;box-sizing:border-box;text-align:center}
+h1{margin:0;font-weight:300;font-size:2.5rem}
+#core{width:200px;height:200px;border-radius:50%;border:2px dashed var(--ac);background:radial-gradient(circle,var(--ac) 0 28%,transparent 30%);color:transparent;cursor:pointer}
+#core.listen{animation:spin 4s linear infinite}
+#core.talk{animation:pulse .6s ease-in-out infinite alternate}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes pulse{to{transform:scale(1.1)}}
+#you{opacity:.6;min-height:1.4em;margin:0}
+#say{font-size:1.4rem;min-height:3em;max-width:32ch;margin:0}
+form{display:flex;gap:8px;width:min(100%,420px)}
+input{flex:1;min-width:0;padding:12px;border-radius:8px;border:1px solid var(--soft);background:transparent;color:var(--fg);font-size:1rem}
+form button{padding:12px 18px;border:0;border-radius:8px;background:var(--ac);color:var(--bg);font-size:1rem}
+</style>
+</head>
+<body>
+<h1>Dexter</h1>
+<button id="core" aria-label="Konuş">Konuş</button>
+<p id="you"></p>
+<p id="say" aria-live="polite">Daireye dokun ve konuş.</p>
+<form id="f">
+  <input id="t" placeholder="Ya da buraya yaz" autocomplete="off">
+  <button>Gönder</button>
+</form>
+<script>
+const core = document.getElementById('core');
+const you = document.getElementById('you');
+const say = document.getElementById('say');
+
+function speak(text){
+  say.textContent = text;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = 'tr-TR';
+  u.onstart = () => core.classList.add('talk');
+  u.onend = u.onerror = () => core.classList.remove('talk');
+  speechSynthesis.speak(u);
+}
+
+// Yeni yetenekleri bu listeye ekleyeceğiz
+const commands = [
+  { words: ['merhaba','selam'], run: () => 'Merhaba, ben Dexter. Seni dinliyorum.' },
+  { words: ['adın ne','kimsin'], run: () => 'Benim adım Dexter.' },
+  { words: ['saat'], run: () => 'Saat ' + new Date().toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'}) },
+  { words: ['tarih','bugün','günlerden'], run: () => 'Bugün ' + new Date().toLocaleDateString('tr-TR',{day:'numeric',month:'long',year:'numeric',weekday:'long'}) },
+  { words: ['nasılsın'], run: () => 'Gayet iyiyim. Sen nasılsın?' }
+];
+
+function handle(text){
+  you.textContent = text;
+  const t = text.toLocaleLowerCase('tr-TR');
+  const c = commands.find(c => c.words.some(w => t.includes(w)));
+  speak(c ? c.run() : 'Bunu henüz bilmiyorum.');
+}
+
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec, listening = false;
+if (Recognition){
+  rec = new Recognition();
+  rec.lang = 'tr-TR';
+  rec.onstart = () => { listening = true; core.classList.add('listen'); say.textContent = 'Dinliyorum…'; };
+  rec.onend = () => {
+    listening = false;
+    core.classList.remove('listen');
+    if (say.textContent === 'Dinliyorum…') say.textContent = 'Seni duyamadım. Daireye tekrar dokun.';
+  };
+  rec.onresult = e => handle(e.results[0][0].transcript);
+  rec.onerror = e => {
+    say.textContent = e.error === 'not-allowed'
+      ? 'Mikrofon izni kapalı. Chrome site ayarlarından izin ver.'
+      : 'Seni duyamadım. Daireye tekrar dokun.';
+  };
+}
+
+core.onclick = () => {
+  if (!rec) { say.textContent = 'Bu tarayıcı ses tanımayı desteklemiyor. Chrome ile aç.'; return; }
+  speechSynthesis.cancel();
+  core.classList.remove('talk');
+  if (listening) rec.stop(); else rec.start();
+};
+
+document.getElementById('f').onsubmit = e => {
+  e.preventDefault();
+  const input = document.getElementById('t');
+  if (input.value.trim()) handle(input.value.trim());
+  input.value = '';
+};
+</script>
+</body>
+</html>
